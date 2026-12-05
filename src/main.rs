@@ -1,126 +1,87 @@
-use std::io::{Write, stdout};
+mod config;
+mod dashboard;
+mod monitors;
+
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::{
-    cursor::MoveTo,
-    execute,
-    terminal::{Clear, ClearType},
-};
-
 use sysinfo::{Disks, Networks, System};
 
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-const KIB: f64 = 1024.0;
-const REFRESH_INTERVAL: u64 = 1;
+use config::{PROCESS_REFRESH_INTERVAL, REFRESH_INTERVAL, STORAGE_REFRESH_INTERVAL};
+
+use monitors::{
+    cpu::get_cpu_info,
+    memory::get_memory_info,
+    network::get_network_info,
+    process::{get_process_info, refresh_processes},
+    storage::get_storage_info,
+    system::get_system_info,
+};
 
 fn main() {
     let mut sys = System::new().expect("Failed to initialize system");
 
-    let disks = Disks::new_with_refreshed_list().expect("Failed to retrieve disks");
+    let mut disks = Disks::new_with_refreshed_list().expect("Failed to retrieve disks");
 
     let mut networks = Networks::new_with_refreshed_list().expect("Failed to retrieve networks");
 
-    sys.refresh_cpu_usage();
+    // Retrieve static system information once.
+    let system_info = get_system_info();
 
-    let mut last_update = Instant::now();
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+    refresh_processes(&mut sys);
+
+    let mut storage_info = get_storage_info(&disks);
+    let mut process_info = get_process_info(&sys);
+
+    let mut last_network_update = Instant::now();
+    let mut last_storage_update = Instant::now();
+    let mut last_process_update = Instant::now();
 
     loop {
         thread::sleep(Duration::from_secs(REFRESH_INTERVAL));
 
+        // Refresh CPU and memory every second.
         sys.refresh_cpu_usage();
         sys.refresh_memory();
 
+        let cpu_info = get_cpu_info(&sys);
+        let memory_info = get_memory_info(&sys);
+
+        // Refresh network information.
         networks.refresh(true);
 
-        let elapsed = last_update.elapsed().as_secs_f64();
-        last_update = Instant::now();
+        let now = Instant::now();
 
-        clear_screen();
+        let elapsed = now.duration_since(last_network_update).as_secs_f64();
 
-        print_system_info();
-        print_cpu_info(&sys);
-        print_memory_info(&sys);
-        print_storage_info(&disks);
-        print_network_info(&networks, elapsed);
+        last_network_update = now;
 
-        println!("\nRefresh interval: 1 second");
-        println!("Press Ctrl+C to exit.");
+        let network_info = get_network_info(&networks, elapsed);
 
-        stdout().flush().unwrap();
-    }
-}
+        // Refresh storage every 10 seconds.
+        if last_storage_update.elapsed() >= Duration::from_secs(STORAGE_REFRESH_INTERVAL) {
+            disks.refresh(true);
+            storage_info = get_storage_info(&disks);
+            last_storage_update = Instant::now();
+        }
 
-fn clear_screen() {
-    execute!(stdout(), Clear(ClearType::All), MoveTo(0, 0)).expect("Failed to clear terminal");
-}
+        // Refresh processes every 3 seconds.
+        if last_process_update.elapsed() >= Duration::from_secs(PROCESS_REFRESH_INTERVAL) {
+            refresh_processes(&mut sys);
+            process_info = get_process_info(&sys);
+            last_process_update = Instant::now();
+        }
 
-fn print_system_info() {
-    println!("================================");
-    println!("      LIVE SYSTEM MONITOR");
-    println!("================================");
-
-    println!("Operating System: {}", System::name().unwrap_or_default());
-
-    println!("OS Version: {}", System::os_version().unwrap_or_default());
-
-    println!("Host Name: {}", System::host_name().unwrap_or_default());
-}
-
-fn print_cpu_info(sys: &System) {
-    println!("\n--- CPU INFORMATION ---");
-
-    println!("Logical CPUs: {}", sys.cpus().len());
-    println!("CPU Usage: {:.2}%", sys.global_cpu_usage());
-}
-
-fn print_memory_info(sys: &System) {
-    let total = sys.total_memory();
-    let used = sys.used_memory();
-    let available = sys.available_memory();
-
-    let percentage = if total > 0 {
-        used as f64 / total as f64 * 100.0
-    } else {
-        0.0
-    };
-
-    println!("\n--- MEMORY INFORMATION ---");
-
-    println!("Total RAM: {:.2} GiB", total as f64 / GIB);
-    println!("Used RAM: {:.2} GiB", used as f64 / GIB);
-    println!("Available RAM: {:.2} GiB", available as f64 / GIB);
-    println!("RAM Usage: {:.2}%", percentage);
-
-    println!("Total Swap: {:.2} GiB", sys.total_swap() as f64 / GIB);
-    println!("Used Swap: {:.2} GiB", sys.used_swap() as f64 / GIB);
-}
-
-fn print_storage_info(disks: &Disks) {
-    println!("\n--- STORAGE INFORMATION ---");
-
-    for disk in disks {
-        let total = disk.total_space();
-        let available = disk.available_space();
-        let used = total.saturating_sub(available);
-
-        println!("Drive: {}", disk.mount_point().display());
-        println!("Total: {:.2} GiB", total as f64 / GIB);
-        println!("Used: {:.2} GiB", used as f64 / GIB);
-        println!("Available: {:.2} GiB", available as f64 / GIB);
-    }
-}
-
-fn print_network_info(networks: &Networks, elapsed: f64) {
-    println!("\n--- NETWORK INFORMATION ---");
-
-    for (interface, data) in networks {
-        let download = data.received() as f64 / elapsed / KIB;
-        let upload = data.transmitted() as f64 / elapsed / KIB;
-
-        println!("Interface: {}", interface.display());
-        println!("Download: {:.2} KiB/s", download);
-        println!("Upload: {:.2} KiB/s", upload);
-        println!("------------------------");
+        // Render all collected information.
+        dashboard::render(
+            &system_info,
+            &cpu_info,
+            &memory_info,
+            &storage_info,
+            &network_info,
+            &process_info,
+        );
     }
 }
