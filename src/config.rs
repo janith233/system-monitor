@@ -9,6 +9,7 @@ pub const PROCESS_REFRESH_INTERVAL: u64 = 3;
 pub const HARDWARE_REFRESH_INTERVAL: u64 = 5;
 pub const BATTERY_REFRESH_INTERVAL: u64 = 10;
 pub const TEMPERATURE_REFRESH_INTERVAL: u64 = 5;
+pub const GPU_REFRESH_INTERVAL: u64 = 2;
 
 // Maximum displayed processes
 pub const MAX_PROCESSES: usize = 5;

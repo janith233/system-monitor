@@ -1,5 +1,6 @@
 pub mod battery;
 pub mod cpu;
+pub mod gpu;
 pub mod hardware;
 pub mod memory;
 pub mod network;

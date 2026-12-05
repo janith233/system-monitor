@@ -7,13 +7,15 @@ use egui_plot::{Line, Plot};
 use sysinfo::{Disks, Networks, System};
 
 use crate::config::{
-    BATTERY_REFRESH_INTERVAL, HARDWARE_REFRESH_INTERVAL, PROCESS_REFRESH_INTERVAL,
-    REFRESH_INTERVAL, STORAGE_REFRESH_INTERVAL, TEMPERATURE_REFRESH_INTERVAL,
+    BATTERY_REFRESH_INTERVAL, GPU_REFRESH_INTERVAL, HARDWARE_REFRESH_INTERVAL,
+    PROCESS_REFRESH_INTERVAL, REFRESH_INTERVAL, STORAGE_REFRESH_INTERVAL,
+    TEMPERATURE_REFRESH_INTERVAL,
 };
 
 use crate::monitors::{
     battery::{BatteryInfo, BatteryMonitor},
     cpu::{CpuInfo, get_cpu_info},
+    gpu::{GpuMonitor, format_gpu_memory},
     hardware::{HardwareInfo, get_hardware_info, get_uptime},
     memory::{MemoryInfo, get_memory_info},
     network::{NetworkInfo, get_network_info},
@@ -38,6 +40,7 @@ enum Page {
     Hardware,
     Battery,
     Temperatures,
+    Gpu,
 }
 
 // Application state
@@ -60,6 +63,8 @@ pub struct MonitorApp {
     temperature_monitor: Option<TemperatureMonitor>,
     temperature_info: Vec<TemperatureInfo>,
 
+    gpu_monitor: GpuMonitor,
+
     cpu_history: VecDeque<f64>,
     memory_history: VecDeque<f64>,
 
@@ -70,12 +75,13 @@ pub struct MonitorApp {
     last_hardware_refresh: Instant,
     last_battery_refresh: Instant,
     last_temperature_refresh: Instant,
+    last_gpu_refresh: Instant,
 
     current_page: Page,
 }
 
 impl MonitorApp {
-    // Initialize the application
+    // Initialize application
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
 
@@ -105,6 +111,9 @@ impl MonitorApp {
             .map(|monitor| monitor.get_info())
             .unwrap_or_default();
 
+        // Initialize GPU monitoring
+        let gpu_monitor = GpuMonitor::new();
+
         Self {
             system_info: get_system_info(),
             cpu_info: get_cpu_info(&sys),
@@ -119,6 +128,8 @@ impl MonitorApp {
 
             temperature_monitor,
             temperature_info,
+
+            gpu_monitor,
 
             sys,
             disks,
@@ -135,6 +146,7 @@ impl MonitorApp {
             last_hardware_refresh: Instant::now(),
             last_battery_refresh: Instant::now(),
             last_temperature_refresh: Instant::now(),
+            last_gpu_refresh: Instant::now(),
 
             current_page: Page::Overview,
         }
@@ -152,7 +164,6 @@ impl MonitorApp {
             self.last_hardware_refresh = Instant::now();
         }
 
-        // Update CPU and memory information
         self.cpu_info = get_cpu_info(&self.sys);
         self.memory_info = get_memory_info(&self.sys);
 
@@ -196,7 +207,6 @@ impl MonitorApp {
                     self.battery_monitor = None;
                 }
             } else {
-                // Retry battery detection
                 self.battery_monitor = BatteryMonitor::new();
 
                 self.battery_info = self
@@ -217,6 +227,13 @@ impl MonitorApp {
             }
 
             self.last_temperature_refresh = Instant::now();
+        }
+
+        // Refresh GPU information
+        if self.last_gpu_refresh.elapsed() >= Duration::from_secs(GPU_REFRESH_INTERVAL) {
+            self.gpu_monitor.refresh();
+
+            self.last_gpu_refresh = Instant::now();
         }
 
         // Limit CPU history
@@ -254,7 +271,7 @@ impl MonitorApp {
 
         ui.add_space(15.0);
 
-        // CPU information
+        // CPU summary
         ui.group(|ui| {
             ui.heading("CPU");
 
@@ -283,7 +300,7 @@ impl MonitorApp {
 
         ui.add_space(10.0);
 
-        // Memory information
+        // Memory summary
         ui.group(|ui| {
             ui.heading("Memory");
 
@@ -307,6 +324,41 @@ impl MonitorApp {
         });
 
         ui.add_space(10.0);
+
+        // GPU summary
+        for (index, gpu) in self.gpu_monitor.get_info().iter().enumerate() {
+            ui.group(|ui| {
+                ui.heading(format!("GPU {}", index));
+
+                ui.label(&gpu.name);
+
+                match gpu.utilization {
+                    Some(usage) => {
+                        ui.add(
+                            egui::ProgressBar::new((usage / 100.0) as f32)
+                                .show_percentage()
+                                .fill(egui::Color32::from_rgb(52, 211, 153)),
+                        );
+                    }
+
+                    None => {
+                        ui.label("GPU utilization unavailable");
+                    }
+                }
+
+                match gpu.shared_usage {
+                    Some(usage) => {
+                        ui.label(format!("Shared Memory: {}", format_gpu_memory(usage)));
+                    }
+
+                    None => {
+                        ui.label("Shared Memory: Unavailable");
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+        }
 
         // Battery summary
         if let Some(battery) = &self.battery_info {
@@ -349,6 +401,7 @@ impl MonitorApp {
             "CPU Usage",
             &self.cpu_history,
             egui::Color32::from_rgb(96, 165, 250),
+            REFRESH_INTERVAL,
         );
 
         ui.add_space(15.0);
@@ -364,7 +417,34 @@ impl MonitorApp {
             "Memory Usage",
             &self.memory_history,
             egui::Color32::from_rgb(167, 139, 250),
+            REFRESH_INTERVAL,
         );
+
+        // GPU performance graphs
+        for (index, gpu) in self.gpu_monitor.get_info().iter().enumerate() {
+            ui.add_space(15.0);
+
+            ui.heading(format!("GPU {} - {}", index, gpu.name));
+
+            match gpu.utilization {
+                Some(usage) => {
+                    ui.label(format!("GPU Usage: {:.2}%", usage));
+
+                    draw_graph(
+                        ui,
+                        &format!("performance_gpu_{}", index),
+                        "GPU Usage",
+                        &gpu.history,
+                        egui::Color32::from_rgb(52, 211, 153),
+                        GPU_REFRESH_INTERVAL,
+                    );
+                }
+
+                None => {
+                    ui.label("GPU utilization unavailable");
+                }
+            }
+        }
     }
 
     // Processes page
@@ -387,7 +467,6 @@ impl MonitorApp {
                     let cores = self.cpu_info.logical_cores.max(1) as f32;
 
                     ui.label(process.pid.to_string());
-
                     ui.label(&process.name);
 
                     ui.label(format!("{:.2}", process.cpu_usage / cores));
@@ -505,7 +584,38 @@ impl MonitorApp {
 
         ui.add_space(15.0);
 
-        // Individual logical processor utilization
+        // Graphics adapter specifications
+        ui.group(|ui| {
+            ui.heading("Graphics Adapters");
+
+            let adapters = self.gpu_monitor.get_info();
+
+            if adapters.is_empty() {
+                ui.label("No supported graphics adapters detected");
+            }
+
+            for (index, gpu) in adapters.iter().enumerate() {
+                ui.label(format!("GPU {}: {}", index, gpu.name));
+
+                ui.label(format!("Manufacturer: {}", gpu.manufacturer));
+
+                ui.label(format!(
+                    "Dedicated Memory: {}",
+                    format_gpu_memory(gpu.dedicated_memory)
+                ));
+
+                ui.label(format!(
+                    "Shared Memory Capacity: {}",
+                    format_gpu_memory(gpu.shared_memory)
+                ));
+
+                ui.separator();
+            }
+        });
+
+        ui.add_space(15.0);
+
+        // Logical processor utilization
         ui.heading("Logical Processor Utilization");
         ui.add_space(10.0);
 
@@ -695,7 +805,6 @@ impl MonitorApp {
         ui.heading("Hardware Temperatures");
         ui.add_space(10.0);
 
-        // Handle unavailable temperature sensors
         if self.temperature_info.is_empty() {
             ui.group(|ui| {
                 ui.heading("No Temperature Sensors");
@@ -716,7 +825,6 @@ impl MonitorApp {
             return;
         }
 
-        // Display available sensors
         for sensor in &self.temperature_info {
             ui.group(|ui| {
                 ui.heading(&sensor.label);
@@ -739,11 +847,7 @@ impl MonitorApp {
                         );
 
                         if is_critical {
-                            ui.colored_label(
-                                color,
-                                "Reported critical \
-                                threshold reached",
-                            );
+                            ui.colored_label(color, "Reported critical threshold reached");
                         }
                     }
 
@@ -771,6 +875,189 @@ impl MonitorApp {
             TEMPERATURE_REFRESH_INTERVAL
         ));
     }
+
+    // GPU monitoring page
+    fn gpu_page(&self, ui: &mut egui::Ui) {
+        ui.heading("Graphics Processing Units");
+        ui.add_space(10.0);
+
+        let adapters = self.gpu_monitor.get_info();
+
+        // Handle unavailable graphics adapters
+        if adapters.is_empty() {
+            ui.group(|ui| {
+                ui.heading("No GPU Detected");
+
+                ui.label("No supported graphics adapters were detected.");
+
+                ui.label(
+                    "Check your graphics drivers and Windows \
+                    graphics adapter settings.",
+                );
+            });
+
+            return;
+        }
+
+        ui.label(format!("{} graphics adapter(s) detected", adapters.len()));
+
+        ui.add_space(10.0);
+
+        // Display each detected GPU
+        for (index, gpu) in adapters.iter().enumerate() {
+            ui.push_id(index, |ui| {
+                // GPU specifications
+                ui.group(|ui| {
+                    ui.heading(format!("GPU {} - {}", index, gpu.name));
+
+                    ui.label(format!("Manufacturer: {}", gpu.manufacturer));
+
+                    ui.label(format!(
+                        "Dedicated Memory Capacity: {}",
+                        format_gpu_memory(gpu.dedicated_memory)
+                    ));
+
+                    ui.label(format!(
+                        "Shared Memory Capacity: {}",
+                        format_gpu_memory(gpu.shared_memory)
+                    ));
+                });
+
+                ui.add_space(10.0);
+
+                // GPU utilization
+                ui.group(|ui| {
+                    ui.heading("GPU Utilization");
+
+                    match gpu.utilization {
+                        Some(usage) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(52, 211, 153),
+                                egui::RichText::new(format!("{:.2}%", usage)).size(28.0),
+                            );
+
+                            ui.add(
+                                egui::ProgressBar::new((usage / 100.0) as f32)
+                                    .show_percentage()
+                                    .fill(egui::Color32::from_rgb(52, 211, 153)),
+                            );
+
+                            ui.add_space(10.0);
+
+                            draw_graph(
+                                ui,
+                                &format!("gpu_graph_{}", index),
+                                "GPU Usage",
+                                &gpu.history,
+                                egui::Color32::from_rgb(52, 211, 153),
+                                GPU_REFRESH_INTERVAL,
+                            );
+                        }
+
+                        None => {
+                            ui.label("GPU utilization unavailable");
+
+                            ui.small(
+                                "Waiting for valid Windows \
+                                performance counter readings.",
+                            );
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Dedicated GPU memory
+                gpu_memory_card(
+                    ui,
+                    "Dedicated GPU Memory",
+                    gpu.dedicated_usage,
+                    gpu.dedicated_memory,
+                    egui::Color32::from_rgb(167, 139, 250),
+                );
+
+                ui.add_space(10.0);
+
+                // Shared GPU memory
+                gpu_memory_card(
+                    ui,
+                    "Shared GPU Memory",
+                    gpu.shared_usage,
+                    gpu.shared_memory,
+                    egui::Color32::from_rgb(96, 165, 250),
+                );
+
+                ui.add_space(10.0);
+
+                // Additional information
+                ui.group(|ui| {
+                    ui.heading("Additional Information");
+
+                    ui.label("GPU Temperature: Not implemented");
+                    ui.label("GPU Clock Speed: Not implemented");
+
+                    ui.small(
+                        "Additional hardware sensors will be \
+                        introduced in a later phase.",
+                    );
+                });
+
+                ui.add_space(15.0);
+                ui.separator();
+                ui.add_space(15.0);
+            });
+        }
+
+        ui.small(format!(
+            "GPU refresh interval: {} seconds",
+            GPU_REFRESH_INTERVAL
+        ));
+
+        ui.small("Utilization represents the busiest detected GPU engine.");
+    }
+}
+
+// Reusable GPU memory card
+fn gpu_memory_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    usage: Option<u64>,
+    capacity: u64,
+    color: egui::Color32,
+) {
+    ui.group(|ui| {
+        ui.heading(title);
+
+        ui.label(format!(
+            "Reported Capacity: {}",
+            format_gpu_memory(capacity)
+        ));
+
+        match usage {
+            Some(used) => {
+                ui.label(format!("Current Usage: {}", format_gpu_memory(used)));
+
+                if capacity > 0 {
+                    let percentage = used as f64 / capacity as f64 * 100.0;
+
+                    ui.add(
+                        egui::ProgressBar::new((percentage / 100.0).clamp(0.0, 1.0) as f32)
+                            .text(format!("{:.2}%", percentage))
+                            .fill(color),
+                    );
+                } else {
+                    ui.small(
+                        "Percentage unavailable because the \
+                        reported capacity is zero.",
+                    );
+                }
+            }
+
+            None => {
+                ui.label("Current Usage: Unavailable");
+            }
+        }
+    });
 }
 
 // Battery charge indicator colour
@@ -791,15 +1078,29 @@ fn draw_graph(
     name: &str,
     history: &VecDeque<f64>,
     color: egui::Color32,
+    sample_interval: u64,
 ) {
+    if history.is_empty() {
+        ui.label("Collecting performance data...");
+        return;
+    }
+
     let points: Vec<[f64; 2]> = history
         .iter()
         .enumerate()
-        .map(|(index, value)| [index as f64, *value])
+        .map(|(index, value)| {
+            let age = (history.len() - 1 - index) as f64 * sample_interval as f64;
+
+            [-age, *value]
+        })
         .collect();
+
+    let history_duration = (HISTORY_LIMIT - 1) as f64 * sample_interval as f64;
 
     Plot::new(id)
         .height(180.0)
+        .include_x(-history_duration)
+        .include_x(0.0)
         .include_y(0.0)
         .include_y(100.0)
         .allow_zoom(false)
@@ -807,6 +1108,8 @@ fn draw_graph(
         .show(ui, |plot_ui| {
             plot_ui.line(Line::new(name, points).color(color).width(2.0));
         });
+
+    ui.small("Horizontal axis: approximate seconds before latest sample");
 }
 
 // Main GUI implementation
@@ -845,12 +1148,14 @@ impl eframe::App for MonitorApp {
                 ui.selectable_value(&mut self.current_page, Page::Battery, "Battery");
 
                 ui.selectable_value(&mut self.current_page, Page::Temperatures, "Temperatures");
+
+                ui.selectable_value(&mut self.current_page, Page::Gpu, "GPU");
             });
 
             ui.separator();
             ui.add_space(10.0);
 
-            // Display the selected page
+            // Display selected page
             egui::ScrollArea::vertical().show(ui, |ui| match self.current_page {
                 Page::Overview => self.overview_page(ui),
 
@@ -867,6 +1172,8 @@ impl eframe::App for MonitorApp {
                 Page::Battery => self.battery_page(ui),
 
                 Page::Temperatures => self.temperature_page(ui),
+
+                Page::Gpu => self.gpu_page(ui),
             });
         });
     }
