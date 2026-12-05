@@ -6,21 +6,28 @@ use egui_plot::{Line, Plot};
 
 use sysinfo::{Disks, Networks, System};
 
-use crate::config::{PROCESS_REFRESH_INTERVAL, REFRESH_INTERVAL, STORAGE_REFRESH_INTERVAL};
+use crate::config::{
+    BATTERY_REFRESH_INTERVAL, HARDWARE_REFRESH_INTERVAL, PROCESS_REFRESH_INTERVAL,
+    REFRESH_INTERVAL, STORAGE_REFRESH_INTERVAL, TEMPERATURE_REFRESH_INTERVAL,
+};
 
 use crate::monitors::{
+    battery::{BatteryInfo, BatteryMonitor},
     cpu::{CpuInfo, get_cpu_info},
+    hardware::{HardwareInfo, get_hardware_info, get_uptime},
     memory::{MemoryInfo, get_memory_info},
     network::{NetworkInfo, get_network_info},
     process::{ProcessInfo, get_process_info, refresh_processes},
     storage::{DiskInfo, get_storage_info},
     system::{SystemInfo, get_system_info},
+    temperature::{TemperatureInfo, TemperatureMonitor},
 };
 
 use super::theme;
 
 const HISTORY_LIMIT: usize = 60;
 
+// Navigation pages
 #[derive(PartialEq)]
 enum Page {
     Overview,
@@ -28,8 +35,12 @@ enum Page {
     Processes,
     Storage,
     Network,
+    Hardware,
+    Battery,
+    Temperatures,
 }
 
+// Application state
 pub struct MonitorApp {
     sys: System,
     disks: Disks,
@@ -41,6 +52,13 @@ pub struct MonitorApp {
     storage_info: Vec<DiskInfo>,
     network_info: Vec<NetworkInfo>,
     process_info: Vec<ProcessInfo>,
+    hardware_info: HardwareInfo,
+
+    battery_monitor: Option<BatteryMonitor>,
+    battery_info: Option<BatteryInfo>,
+
+    temperature_monitor: Option<TemperatureMonitor>,
+    temperature_info: Vec<TemperatureInfo>,
 
     cpu_history: VecDeque<f64>,
     memory_history: VecDeque<f64>,
@@ -49,11 +67,15 @@ pub struct MonitorApp {
     last_network_refresh: Instant,
     last_storage_refresh: Instant,
     last_process_refresh: Instant,
+    last_hardware_refresh: Instant,
+    last_battery_refresh: Instant,
+    last_temperature_refresh: Instant,
 
     current_page: Page,
 }
 
 impl MonitorApp {
+    // Initialize the application
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
 
@@ -63,9 +85,25 @@ impl MonitorApp {
 
         let networks = Networks::new_with_refreshed_list().expect("Failed to retrieve networks");
 
+        // Initial resource collection
         sys.refresh_cpu_usage();
+        sys.refresh_cpu_frequency();
         sys.refresh_memory();
+
         refresh_processes(&mut sys);
+
+        // Initialize battery monitoring
+        let battery_monitor = BatteryMonitor::new();
+
+        let battery_info = battery_monitor.as_ref().map(|monitor| monitor.get_info());
+
+        // Initialize temperature monitoring
+        let temperature_monitor = TemperatureMonitor::new();
+
+        let temperature_info = temperature_monitor
+            .as_ref()
+            .map(|monitor| monitor.get_info())
+            .unwrap_or_default();
 
         Self {
             system_info: get_system_info(),
@@ -74,38 +112,64 @@ impl MonitorApp {
             storage_info: get_storage_info(&disks),
             network_info: Vec::new(),
             process_info: get_process_info(&sys),
+            hardware_info: get_hardware_info(&sys),
+
+            battery_monitor,
+            battery_info,
+
+            temperature_monitor,
+            temperature_info,
 
             sys,
             disks,
             networks,
 
             cpu_history: VecDeque::with_capacity(HISTORY_LIMIT),
+
             memory_history: VecDeque::with_capacity(HISTORY_LIMIT),
 
             last_refresh: Instant::now(),
             last_network_refresh: Instant::now(),
             last_storage_refresh: Instant::now(),
             last_process_refresh: Instant::now(),
+            last_hardware_refresh: Instant::now(),
+            last_battery_refresh: Instant::now(),
+            last_temperature_refresh: Instant::now(),
 
             current_page: Page::Overview,
         }
     }
 
+    // Refresh system resources
     fn refresh(&mut self) {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
 
+        // Refresh CPU frequency
+        if self.last_hardware_refresh.elapsed() >= Duration::from_secs(HARDWARE_REFRESH_INTERVAL) {
+            self.sys.refresh_cpu_frequency();
+
+            self.last_hardware_refresh = Instant::now();
+        }
+
+        // Update CPU and memory information
         self.cpu_info = get_cpu_info(&self.sys);
         self.memory_info = get_memory_info(&self.sys);
 
+        // Refresh network information
         self.networks.refresh(true);
 
-        let elapsed = self.last_network_refresh.elapsed().as_secs_f64();
+        let elapsed = self
+            .last_network_refresh
+            .elapsed()
+            .as_secs_f64()
+            .max(f64::EPSILON);
 
         self.last_network_refresh = Instant::now();
 
         self.network_info = get_network_info(&self.networks, elapsed);
 
+        // Refresh storage information
         if self.last_storage_refresh.elapsed() >= Duration::from_secs(STORAGE_REFRESH_INTERVAL) {
             self.disks.refresh(true);
 
@@ -114,6 +178,7 @@ impl MonitorApp {
             self.last_storage_refresh = Instant::now();
         }
 
+        // Refresh process information
         if self.last_process_refresh.elapsed() >= Duration::from_secs(PROCESS_REFRESH_INTERVAL) {
             refresh_processes(&mut self.sys);
 
@@ -122,21 +187,56 @@ impl MonitorApp {
             self.last_process_refresh = Instant::now();
         }
 
-        // Keep only the most recent 60 samples.
+        // Refresh battery information
+        if self.last_battery_refresh.elapsed() >= Duration::from_secs(BATTERY_REFRESH_INTERVAL) {
+            if let Some(monitor) = &mut self.battery_monitor {
+                self.battery_info = monitor.refresh();
+
+                if self.battery_info.is_none() {
+                    self.battery_monitor = None;
+                }
+            } else {
+                // Retry battery detection
+                self.battery_monitor = BatteryMonitor::new();
+
+                self.battery_info = self
+                    .battery_monitor
+                    .as_ref()
+                    .map(|monitor| monitor.get_info());
+            }
+
+            self.last_battery_refresh = Instant::now();
+        }
+
+        // Refresh temperature information
+        if self.last_temperature_refresh.elapsed()
+            >= Duration::from_secs(TEMPERATURE_REFRESH_INTERVAL)
+        {
+            if let Some(monitor) = &mut self.temperature_monitor {
+                self.temperature_info = monitor.refresh();
+            }
+
+            self.last_temperature_refresh = Instant::now();
+        }
+
+        // Limit CPU history
         if self.cpu_history.len() >= HISTORY_LIMIT {
             self.cpu_history.pop_front();
         }
 
+        // Limit memory history
         if self.memory_history.len() >= HISTORY_LIMIT {
             self.memory_history.pop_front();
         }
 
+        // Store latest readings
         self.cpu_history.push_back(self.cpu_info.usage as f64);
 
         self.memory_history
             .push_back(self.memory_info.usage_percentage);
     }
 
+    // Overview page
     fn overview_page(&self, ui: &mut egui::Ui) {
         ui.heading("System Overview");
         ui.add_space(10.0);
@@ -150,10 +250,15 @@ impl MonitorApp {
 
         ui.label(format!("Kernel: {}", self.system_info.kernel_version));
 
+        ui.label(format!("Uptime: {}", get_uptime()));
+
         ui.add_space(15.0);
 
+        // CPU information
         ui.group(|ui| {
             ui.heading("CPU");
+
+            ui.label(&self.hardware_info.cpu_brand);
 
             ui.label(format!(
                 "{} logical processors",
@@ -165,10 +270,20 @@ impl MonitorApp {
                     .show_percentage()
                     .fill(egui::Color32::from_rgb(96, 165, 250)),
             );
+
+            if self.cpu_info.average_frequency > 0 {
+                ui.label(format!(
+                    "Reported Frequency: {:.2} GHz",
+                    self.cpu_info.average_frequency as f64 / 1000.0
+                ));
+            } else {
+                ui.label("Reported Frequency: Unavailable");
+            }
         });
 
         ui.add_space(10.0);
 
+        // Memory information
         ui.group(|ui| {
             ui.heading("Memory");
 
@@ -193,9 +308,35 @@ impl MonitorApp {
 
         ui.add_space(10.0);
 
+        // Battery summary
+        if let Some(battery) = &self.battery_info {
+            ui.group(|ui| {
+                ui.heading("Battery");
+
+                if battery.percentage.is_finite() && (0.0..=100.0).contains(&battery.percentage) {
+                    ui.add(
+                        egui::ProgressBar::new(battery.percentage / 100.0)
+                            .show_percentage()
+                            .fill(battery_color(battery.percentage)),
+                    );
+                } else {
+                    ui.label("Charge level unavailable");
+                }
+
+                ui.label(format!("Status: {}", battery.state));
+
+                if let Some(health) = battery.health.filter(|h| h.is_finite()) {
+                    ui.label(format!("Battery Health: {:.2}%", health));
+                }
+            });
+
+            ui.add_space(10.0);
+        }
+
         self.storage_page(ui);
     }
 
+    // Performance page
     fn performance_page(&self, ui: &mut egui::Ui) {
         ui.heading("Performance");
         ui.add_space(10.0);
@@ -226,6 +367,7 @@ impl MonitorApp {
         );
     }
 
+    // Processes page
     fn processes_page(&self, ui: &mut egui::Ui) {
         ui.heading("Top Processes by RAM");
         ui.add_space(10.0);
@@ -238,12 +380,14 @@ impl MonitorApp {
                 ui.strong("Process");
                 ui.strong("CPU (%)");
                 ui.strong("RAM (MiB)");
+
                 ui.end_row();
 
                 for process in &self.process_info {
                     let cores = self.cpu_info.logical_cores.max(1) as f32;
 
                     ui.label(process.pid.to_string());
+
                     ui.label(&process.name);
 
                     ui.label(format!("{:.2}", process.cpu_usage / cores));
@@ -255,6 +399,7 @@ impl MonitorApp {
             });
     }
 
+    // Storage page
     fn storage_page(&self, ui: &mut egui::Ui) {
         ui.heading("Storage");
         ui.add_space(10.0);
@@ -277,9 +422,14 @@ impl MonitorApp {
         }
     }
 
+    // Network page
     fn network_page(&self, ui: &mut egui::Ui) {
         ui.heading("Network");
         ui.add_space(10.0);
+
+        if self.network_info.is_empty() {
+            ui.label("Collecting network information...");
+        }
 
         for network in &self.network_info {
             ui.group(|ui| {
@@ -293,8 +443,348 @@ impl MonitorApp {
             ui.add_space(10.0);
         }
     }
+
+    // Hardware information page
+    fn hardware_page(&self, ui: &mut egui::Ui) {
+        ui.heading("Hardware Information");
+        ui.add_space(10.0);
+
+        // Processor specifications
+        ui.group(|ui| {
+            ui.heading("Processor");
+
+            ui.label(format!("Model: {}", self.hardware_info.cpu_brand));
+
+            ui.label(format!("Manufacturer: {}", self.hardware_info.cpu_vendor));
+
+            let physical_cores = self
+                .hardware_info
+                .physical_cores
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "Unavailable".to_string());
+
+            ui.label(format!("Physical Cores: {}", physical_cores));
+
+            ui.label(format!(
+                "Logical Processors: {}",
+                self.hardware_info.logical_cores
+            ));
+
+            if self.cpu_info.average_frequency > 0 {
+                ui.label(format!(
+                    "Average Reported Frequency: {:.2} GHz",
+                    self.cpu_info.average_frequency as f64 / 1000.0
+                ));
+            } else {
+                ui.label("Reported Frequency: Unavailable");
+            }
+
+            ui.label(format!("Architecture: {}", self.hardware_info.architecture));
+        });
+
+        ui.add_space(15.0);
+
+        // System specifications
+        ui.group(|ui| {
+            ui.heading("System");
+
+            ui.label(format!(
+                "Operating System: {} {}",
+                self.system_info.os_name, self.system_info.os_version
+            ));
+
+            ui.label(format!(
+                "Kernel Version: {}",
+                self.system_info.kernel_version
+            ));
+
+            ui.label(format!("System Uptime: {}", get_uptime()));
+
+            ui.label(format!("Usable RAM: {:.2} GiB", self.memory_info.total));
+        });
+
+        ui.add_space(15.0);
+
+        // Individual logical processor utilization
+        ui.heading("Logical Processor Utilization");
+        ui.add_space(10.0);
+
+        egui::Grid::new("logical_processors")
+            .num_columns(2)
+            .spacing([20.0, 10.0])
+            .show(ui, |ui| {
+                for (index, core) in self.cpu_info.cores.iter().enumerate() {
+                    ui.group(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(200.0);
+
+                            ui.label(format!("CPU {}", core.index));
+
+                            ui.add(
+                                egui::ProgressBar::new(core.usage / 100.0)
+                                    .show_percentage()
+                                    .desired_width(200.0)
+                                    .fill(egui::Color32::from_rgb(96, 165, 250)),
+                            );
+
+                            if core.frequency > 0 {
+                                ui.small(format!(
+                                    "{:.2} GHz (reported)",
+                                    core.frequency as f64 / 1000.0
+                                ));
+                            } else {
+                                ui.small("Frequency unavailable");
+                            }
+                        });
+                    });
+
+                    if (index + 1) % 2 == 0 {
+                        ui.end_row();
+                    }
+                }
+
+                if self.cpu_info.cores.len() % 2 != 0 {
+                    ui.end_row();
+                }
+            });
+    }
+
+    // Battery page
+    fn battery_page(&self, ui: &mut egui::Ui) {
+        ui.heading("Battery Information");
+        ui.add_space(10.0);
+
+        let Some(battery) = &self.battery_info else {
+            ui.group(|ui| {
+                ui.heading("Battery Unavailable");
+
+                ui.label("No supported battery information was detected.");
+
+                ui.label("Battery detection will be retried automatically.");
+            });
+
+            return;
+        };
+
+        // Battery charge level
+        ui.group(|ui| {
+            ui.heading("Battery Level");
+
+            if battery.percentage.is_finite() && (0.0..=100.0).contains(&battery.percentage) {
+                ui.add(
+                    egui::ProgressBar::new(battery.percentage / 100.0)
+                        .show_percentage()
+                        .fill(battery_color(battery.percentage)),
+                );
+            } else {
+                ui.label("Charge level unavailable");
+            }
+
+            ui.label(format!("Status: {}", battery.state));
+
+            let remaining = battery.time_remaining.as_deref().unwrap_or("Unavailable");
+
+            let time_label = if battery.state == "Charging" {
+                "Estimated time until full"
+            } else if battery.state == "Discharging" {
+                "Estimated remaining battery time"
+            } else {
+                "Estimated battery time"
+            };
+
+            ui.label(format!("{}: {}", time_label, remaining));
+        });
+
+        ui.add_space(15.0);
+
+        // Battery health
+        ui.group(|ui| {
+            ui.heading("Battery Health");
+
+            match battery.health.filter(|h| h.is_finite()) {
+                Some(health) => {
+                    let color = if health >= 80.0 {
+                        egui::Color32::from_rgb(34, 197, 94)
+                    } else if health >= 60.0 {
+                        egui::Color32::from_rgb(234, 179, 8)
+                    } else {
+                        egui::Color32::from_rgb(239, 68, 68)
+                    };
+
+                    ui.add(
+                        egui::ProgressBar::new((health / 100.0).clamp(0.0, 1.0))
+                            .text(format!("{:.2}%", health))
+                            .fill(color),
+                    );
+
+                    ui.label(format!(
+                        "Estimated Capacity Wear: {:.2}%",
+                        (100.0 - health).max(0.0)
+                    ));
+                }
+
+                None => {
+                    ui.label("Battery health unavailable");
+                }
+            }
+        });
+
+        ui.add_space(15.0);
+
+        // Battery specifications
+        ui.group(|ui| {
+            ui.heading("Battery Specifications");
+
+            if battery.design_capacity.is_finite() && battery.design_capacity > 0.0 {
+                ui.label(format!(
+                    "Design Capacity: {:.2} Wh",
+                    battery.design_capacity
+                ));
+            } else {
+                ui.label("Design Capacity: Unavailable");
+            }
+
+            if battery.full_capacity.is_finite() && battery.full_capacity > 0.0 {
+                ui.label(format!(
+                    "Full Charge Capacity: {:.2} Wh",
+                    battery.full_capacity
+                ));
+            } else {
+                ui.label("Full Charge Capacity: Unavailable");
+            }
+
+            if battery.current_energy.is_finite() && battery.current_energy >= 0.0 {
+                ui.label(format!("Current Energy: {:.2} Wh", battery.current_energy));
+            } else {
+                ui.label("Current Energy: Unavailable");
+            }
+
+            if battery.voltage.is_finite() && battery.voltage > 0.0 {
+                ui.label(format!("Voltage: {:.2} V", battery.voltage));
+            } else {
+                ui.label("Voltage: Unavailable");
+            }
+
+            if battery.power_rate.is_finite() {
+                ui.label(format!("Reported Power Rate: {:.2} W", battery.power_rate));
+            } else {
+                ui.label("Power Rate: Unavailable");
+            }
+
+            match battery.cycle_count {
+                Some(cycles) => {
+                    ui.label(format!("Cycle Count: {}", cycles));
+                }
+
+                None => {
+                    ui.label("Cycle Count: Unavailable");
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        ui.small(format!(
+            "Battery refresh interval: {} seconds",
+            BATTERY_REFRESH_INTERVAL
+        ));
+    }
+
+    // Hardware temperatures page
+    fn temperature_page(&self, ui: &mut egui::Ui) {
+        ui.heading("Hardware Temperatures");
+        ui.add_space(10.0);
+
+        // Handle unavailable temperature sensors
+        if self.temperature_info.is_empty() {
+            ui.group(|ui| {
+                ui.heading("No Temperature Sensors");
+
+                ui.label("No supported temperature sensors were detected.");
+
+                ui.label(
+                    "Windows may not expose all hardware \
+                    temperature sensors.",
+                );
+
+                ui.label(
+                    "Some hardware requires additional \
+                    sensor drivers.",
+                );
+            });
+
+            return;
+        }
+
+        // Display available sensors
+        for sensor in &self.temperature_info {
+            ui.group(|ui| {
+                ui.heading(&sensor.label);
+
+                match sensor.temperature.filter(|t| t.is_finite()) {
+                    Some(temperature) => {
+                        let critical = sensor.critical.filter(|t| t.is_finite() && *t > 0.0);
+
+                        let is_critical = critical.is_some_and(|limit| temperature >= limit);
+
+                        let color = if is_critical {
+                            egui::Color32::from_rgb(239, 68, 68)
+                        } else {
+                            egui::Color32::from_rgb(96, 165, 250)
+                        };
+
+                        ui.colored_label(
+                            color,
+                            egui::RichText::new(format!("{:.1} °C", temperature)).size(28.0),
+                        );
+
+                        if is_critical {
+                            ui.colored_label(
+                                color,
+                                "Reported critical \
+                                threshold reached",
+                            );
+                        }
+                    }
+
+                    None => {
+                        ui.label("Temperature unavailable");
+                    }
+                }
+
+                match sensor.critical.filter(|t| t.is_finite()) {
+                    Some(critical) if critical > 0.0 => {
+                        ui.label(format!("Critical Threshold: {:.1} °C", critical));
+                    }
+
+                    _ => {
+                        ui.label("Critical Threshold: Unavailable");
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+        }
+
+        ui.small(format!(
+            "Temperature refresh interval: {} seconds",
+            TEMPERATURE_REFRESH_INTERVAL
+        ));
+    }
 }
 
+// Battery charge indicator colour
+fn battery_color(percentage: f32) -> egui::Color32 {
+    if percentage <= 20.0 {
+        egui::Color32::from_rgb(239, 68, 68)
+    } else if percentage <= 40.0 {
+        egui::Color32::from_rgb(234, 179, 8)
+    } else {
+        egui::Color32::from_rgb(34, 197, 94)
+    }
+}
+
+// Reusable performance graph
 fn draw_graph(
     ui: &mut egui::Ui,
     id: &str,
@@ -319,15 +809,18 @@ fn draw_graph(
         });
 }
 
+// Main GUI implementation
 impl eframe::App for MonitorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let interval = Duration::from_secs(REFRESH_INTERVAL);
 
+        // Refresh resource information
         if self.last_refresh.elapsed() >= interval {
             self.refresh();
             self.last_refresh = Instant::now();
         }
 
+        // Schedule the next GUI update
         ui.ctx()
             .request_repaint_after(interval.saturating_sub(self.last_refresh.elapsed()));
 
@@ -335,6 +828,7 @@ impl eframe::App for MonitorApp {
             ui.heading("System Monitor");
             ui.separator();
 
+            // Navigation menu
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.current_page, Page::Overview, "Overview");
 
@@ -345,11 +839,18 @@ impl eframe::App for MonitorApp {
                 ui.selectable_value(&mut self.current_page, Page::Storage, "Storage");
 
                 ui.selectable_value(&mut self.current_page, Page::Network, "Network");
+
+                ui.selectable_value(&mut self.current_page, Page::Hardware, "Hardware");
+
+                ui.selectable_value(&mut self.current_page, Page::Battery, "Battery");
+
+                ui.selectable_value(&mut self.current_page, Page::Temperatures, "Temperatures");
             });
 
             ui.separator();
             ui.add_space(10.0);
 
+            // Display the selected page
             egui::ScrollArea::vertical().show(ui, |ui| match self.current_page {
                 Page::Overview => self.overview_page(ui),
 
@@ -360,6 +861,12 @@ impl eframe::App for MonitorApp {
                 Page::Storage => self.storage_page(ui),
 
                 Page::Network => self.network_page(ui),
+
+                Page::Hardware => self.hardware_page(ui),
+
+                Page::Battery => self.battery_page(ui),
+
+                Page::Temperatures => self.temperature_page(ui),
             });
         });
     }

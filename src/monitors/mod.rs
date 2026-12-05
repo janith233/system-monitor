@@ -1,6 +1,9 @@
+pub mod battery;
 pub mod cpu;
+pub mod hardware;
 pub mod memory;
 pub mod network;
 pub mod process;
 pub mod storage;
 pub mod system;
+pub mod temperature;
