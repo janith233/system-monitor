@@ -20,7 +20,7 @@ pub fn refresh_processes(sys: &mut System) {
 pub fn get_process_info(sys: &System) -> Vec<ProcessInfo> {
     let mut processes: Vec<_> = sys.processes().values().collect();
 
-    processes.sort_unstable_by(|a, b| b.memory().cmp(&a.memory()));
+    processes.sort_unstable_by_key(|process| std::cmp::Reverse(process.memory()));
 
     processes
         .iter()

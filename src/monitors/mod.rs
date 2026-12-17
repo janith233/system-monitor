@@ -5,6 +5,7 @@ pub mod hardware;
 pub mod memory;
 pub mod network;
 pub mod process;
+pub mod sensors;
 pub mod storage;
 pub mod system;
 pub mod temperature;

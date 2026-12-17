@@ -39,11 +39,7 @@ pub fn get_cpu_info(sys: &System) -> CpuInfo {
         }
     }
 
-    let average_frequency = if valid_count > 0 {
-        total_frequency / valid_count
-    } else {
-        0
-    };
+    let average_frequency = total_frequency.checked_div(valid_count).unwrap_or(0);
 
     CpuInfo {
         logical_cores: sys.cpus().len(),

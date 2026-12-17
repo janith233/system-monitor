@@ -18,7 +18,7 @@ impl TemperatureMonitor {
     }
 
     pub fn refresh(&mut self) -> Vec<TemperatureInfo> {
-        let _ = self.components.refresh(true);
+        self.components.refresh(true);
 
         self.get_info()
     }
