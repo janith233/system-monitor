@@ -1,4 +1,4 @@
-use super::theme;
+use super::{processes::ProcessTable, theme};
 use crate::config::*;
 use crate::monitors::{
     battery::{BatteryInfo, BatteryMonitor},
@@ -7,7 +7,7 @@ use crate::monitors::{
     hardware::{HardwareInfo, get_hardware_info, get_uptime},
     memory::{MemoryInfo, get_memory_info},
     network::{NetworkInfo, get_network_info},
-    process::{ProcessInfo, get_process_info, refresh_processes},
+    process::refresh_processes,
     sensors::Sensors,
     storage::{DiskInfo, get_storage_info},
     system::{SystemInfo, get_system_info},
@@ -44,7 +44,7 @@ pub struct MonitorApp {
     hardware: HardwareInfo,
     drives: Vec<DiskInfo>,
     traffic: Vec<NetworkInfo>,
-    tasks: Vec<ProcessInfo>,
+    tasks: ProcessTable,
     battery: Option<BatteryMonitor>,
     charge: Option<BatteryInfo>,
     native: Option<TemperatureMonitor>,
@@ -144,7 +144,7 @@ impl MonitorApp {
             system: get_system_info(),
             drives: get_storage_info(&disks),
             traffic: vec![],
-            tasks: get_process_info(&sys),
+            tasks: ProcessTable::default(),
             sys,
             disks,
             networks,
@@ -189,7 +189,7 @@ impl MonitorApp {
         }
         if due(&mut self.tasks_at, PROCESS_REFRESH_INTERVAL) {
             refresh_processes(&mut self.sys);
-            self.tasks = get_process_info(&self.sys);
+            self.tasks.invalidate();
         }
         if due(&mut self.battery_at, BATTERY_REFRESH_INTERVAL) {
             if self.battery.is_none() {
@@ -580,6 +580,11 @@ impl eframe::App for MonitorApp {
                 }
             });
             ui.separator();
+            // The process table owns its scroll area so its headers stay visible.
+            if self.page == 2 {
+                self.tasks.show(ui, &self.sys);
+                return;
+            }
             egui::ScrollArea::vertical()
                 .id_salt(self.page)
                 .show(ui, |ui| {
@@ -592,25 +597,6 @@ impl eframe::App for MonitorApp {
                             ui.label(format!("Memory  {:.2}%", self.ram.usage_percentage));
                             graph(ui, "RAM", &self.ram_history, REFRESH_INTERVAL, PURPLE, true);
                             self.graphics(ui, true);
-                        }
-                        2 => {
-                            ui.label("Top processes by RAM");
-                            egui::Grid::new("tasks").striped(true).show(ui, |ui| {
-                                for name in ["PID", "Process", "CPU %", "RAM MiB"] {
-                                    ui.strong(name);
-                                }
-                                ui.end_row();
-                                for p in &self.tasks {
-                                    ui.label(p.pid.to_string());
-                                    ui.label(&p.name);
-                                    ui.label(format!(
-                                        "{:.2}",
-                                        p.cpu_usage / self.cpu.logical_cores.max(1) as f32
-                                    ));
-                                    ui.label(format!("{:.2}", p.memory_usage));
-                                    ui.end_row();
-                                }
-                            });
                         }
                         3 => self.storage(ui),
                         4 => {
