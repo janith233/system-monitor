@@ -3,7 +3,7 @@ use details::Details;
 use std::time::Instant;
 use crate::config::{MIB, PROCESS_REFRESH_INTERVAL};
 use eframe::egui::{self, Ui};
-use sysinfo::System;
+use sysinfo::{Pid, Process, System};
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 enum Column {
@@ -25,6 +25,18 @@ struct Row {
 }
 
 impl Row {
+    fn from_process(p: &Process, cores: f32) -> Self {
+        let mut row = Self::new(
+            p.pid().as_u32(),
+            p.name().to_string_lossy().into_owned(),
+            p.cpu_usage() / cores,
+            p.memory(),
+        );
+        row.start = p.start_time();
+        row.runtime = p.run_time();
+        row
+    }
+
     fn new(pid: u32, name: String, cpu: f32, bytes: u64) -> Self {
         Self { pid, folded: name.to_lowercase(), name, cpu, bytes, start: 0, runtime: 0 }
     }
@@ -39,7 +51,7 @@ pub(super) struct ProcessTable {
     ascending: bool,
     ready: bool,
     paused: bool,
-    details: Option<Details>,
+    details: Option<(u32, Details)>,
     sampled: Option<Instant>,
 }
 
@@ -50,27 +62,25 @@ impl ProcessTable {
 
     fn snapshot(&mut self, sys: &System) {
         let cores = sys.cpus().len().max(1) as f32;
-        self.rows.clear();
-        self.rows.extend(sys.processes().values().map(|p| {
-            let mut row = Row::new(
-                p.pid().as_u32(),
-                p.name().to_string_lossy().into_owned(),
-                p.cpu_usage() / cores,
-                p.memory(),
-            );
-            row.start = p.start_time();
-            row.runtime = p.run_time();
-            row
-        }));
         let now = Instant::now();
-        self.sampled = Some(now);
-        if let Some(view) = &mut self.details {
-            view.update(&self.rows, now);
-        }
         self.ready = true;
-        if self.details.is_none() {
-            self.rebuild();
+        // Keep the table snapshot frozen while a single process is being viewed.
+        // Details::update still checks name and start time, including PID reuse.
+        if let Some((pid, view)) = &mut self.details {
+            let selected = sys.process(Pid::from_u32(*pid)).map(|p| Row::from_process(p, cores));
+            view.update(selected.as_slice(), now);
+            return;
         }
+        self.sampled = Some(now);
+        self.rows.clear();
+        self.rows.extend(sys.processes().values().map(|p| Row::from_process(p, cores)));
+        self.rebuild();
+    }
+
+    fn leave_details(&mut self) {
+        self.details = None;
+        // Paused tables retain their original sample until Resume.
+        self.ready = false;
     }
 
     fn sort_by(&mut self, column: Column) {
@@ -123,13 +133,13 @@ impl ProcessTable {
         if !self.ready && (!self.paused || self.rows.is_empty()) {
             self.snapshot(sys);
         }
-        if let Some(view) = &mut self.details {
+        if let Some((_, view)) = &mut self.details {
             if self.paused {
                 ui.small("Paused. Resume to refresh readings and check for exit.");
             }
             if view.show(ui, self.paused) {
-                self.details = None;
-                self.rebuild();
+                self.leave_details();
+                ui.ctx().request_repaint();
             }
             return;
         }
@@ -164,7 +174,7 @@ impl ProcessTable {
                     let name = egui::Label::new(&r.name).truncate().sense(egui::Sense::click());
                     if ui.add_sized([widths[0], height], name).on_hover_text(&r.name).clicked() {
                         let at = self.sampled.unwrap_or_else(Instant::now);
-                        self.details = Some(Details::open(r, at, sys));
+                        self.details = Some((r.pid, Details::open(r, at, sys)));
                     }
                     for (width, label) in [
                         (widths[1],r.pid.to_string()),
@@ -229,5 +239,29 @@ mod tests {
         t.sort_by(Column::Pid);
         t.sort_by(Column::Pid);
         assert_eq!(ids(&mut t), [120,12,7]);
+    }
+
+    #[test]
+    fn back_invalidates_table_without_losing_filter_or_sort() {
+        let mut t = table();
+        t.query = "worker".into();
+        t.sort_by(Column::Name);
+        t.ready = true;
+        t.leave_details();
+        assert!(!t.ready);
+        assert!(matches!(t.column, Column::Name));
+        assert_eq!(ids(&mut t), [12]);
+    }
+
+    #[test]
+    fn paused_back_keeps_existing_rows_until_resume() {
+        let mut t = table();
+        t.paused = true;
+        t.ready = true;
+        t.rebuild();
+        t.leave_details();
+        assert!(t.paused && !t.ready);
+        assert_eq!(t.visible.len(), 3);
+        assert_eq!(t.rows[t.visible[0]].pid, 7);
     }
 }
