@@ -1,4 +1,6 @@
-// Read-only Phase 6.1 desktop table. The CLI still uses get_process_info.
+mod details;
+use details::Details;
+use std::time::Instant;
 use crate::config::{MIB, PROCESS_REFRESH_INTERVAL};
 use eframe::egui::{self, Ui};
 use sysinfo::System;
@@ -18,17 +20,13 @@ struct Row {
     folded: String,
     cpu: f32,
     bytes: u64,
+    start: u64,
+    runtime: u64,
 }
 
 impl Row {
     fn new(pid: u32, name: String, cpu: f32, bytes: u64) -> Self {
-        Self {
-            pid,
-            folded: name.to_lowercase(),
-            name,
-            cpu,
-            bytes,
-        }
+        Self { pid, folded: name.to_lowercase(), name, cpu, bytes, start: 0, runtime: 0 }
     }
 }
 
@@ -41,6 +39,8 @@ pub(super) struct ProcessTable {
     ascending: bool,
     ready: bool,
     paused: bool,
+    details: Option<Details>,
+    sampled: Option<Instant>,
 }
 
 impl ProcessTable {
@@ -52,15 +52,25 @@ impl ProcessTable {
         let cores = sys.cpus().len().max(1) as f32;
         self.rows.clear();
         self.rows.extend(sys.processes().values().map(|p| {
-            Row::new(
+            let mut row = Row::new(
                 p.pid().as_u32(),
                 p.name().to_string_lossy().into_owned(),
                 p.cpu_usage() / cores,
                 p.memory(),
-            )
+            );
+            row.start = p.start_time();
+            row.runtime = p.run_time();
+            row
         }));
+        let now = Instant::now();
+        self.sampled = Some(now);
+        if let Some(view) = &mut self.details {
+            view.update(&self.rows, now);
+        }
         self.ready = true;
-        self.rebuild();
+        if self.details.is_none() {
+            self.rebuild();
+        }
     }
 
     fn sort_by(&mut self, column: Column) {
@@ -82,18 +92,14 @@ impl ProcessTable {
             None => rows[i].folded.contains(&term),
         }));
         self.visible.sort_unstable_by(|&i, &j| {
-            let (a, b) = (&rows[i], &rows[j]);
+            let (a,b) = (&rows[i], &rows[j]);
             let order = match self.column {
                 Column::Name => a.folded.cmp(&b.folded),
                 Column::Pid => a.pid.cmp(&b.pid),
                 Column::Cpu => a.cpu.total_cmp(&b.cpu),
                 Column::Ram => a.bytes.cmp(&b.bytes),
             };
-            let direction = if self.ascending {
-                order
-            } else {
-                order.reverse()
-            };
+            let direction = if self.ascending { order } else { order.reverse() };
             direction.then_with(|| a.pid.cmp(&b.pid))
         });
     }
@@ -102,97 +108,70 @@ impl ProcessTable {
         ui.heading("Processes");
         let mut reset = false;
         ui.horizontal_wrapped(|ui| {
-            reset = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Process name or exact PID")
-                        .desired_width(270.0),
-                )
-                .changed();
-            if ui.button("Clear").clicked() {
-                self.query.clear();
-                reset = true;
+            if self.details.is_none() {
+                reset = ui.add(egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Process name or exact PID").desired_width(270.0)).changed();
+                if ui.button("Clear").clicked() {
+                    self.query.clear();
+                    reset = true;
+                }
             }
-            if ui
-                .button(if self.paused { "Resume" } else { "Pause table" })
-                .clicked()
-            {
+            if ui.button(if self.paused { "Resume" } else { "Pause updates" }).clicked() {
                 self.paused = !self.paused;
             }
         });
+        if !self.ready && (!self.paused || self.rows.is_empty()) {
+            self.snapshot(sys);
+        }
+        if let Some(view) = &self.details {
+            if self.paused {
+                ui.small("Paused. Resume to refresh readings and check for exit.");
+            }
+            if view.show(ui) {
+                self.details = None;
+                self.rebuild();
+            }
+            return;
+        }
         let widths = [(ui.available_width() - 345.0).max(130.0), 80.0, 94.0, 115.0];
         ui.horizontal(|ui| {
-            for (i, (col, title)) in [
-                (Column::Name, "Name"),
-                (Column::Pid, "PID"),
-                (Column::Cpu, "CPU %"),
-                (Column::Ram, "RAM (MiB)"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let marker = if col != self.column {
-                    ""
-                } else if self.ascending {
-                    " ↑"
-                } else {
-                    " ↓"
-                };
-                if ui
-                    .add_sized(
-                        [widths[i], 26.0],
-                        egui::Button::new(format!("{title}{marker}")),
-                    )
-                    .clicked()
-                {
+            for (i,(col,title)) in [(Column::Name,"Name"),(Column::Pid,"PID"),
+                (Column::Cpu,"CPU %"),(Column::Ram,"RAM (MiB)")].into_iter().enumerate() {
+                let marker = if col != self.column { "" } else if self.ascending { " ^" } else { " v" };
+                if ui.add_sized([widths[i],26.0],egui::Button::new(format!("{title}{marker}"))).clicked() {
                     self.sort_by(col);
                     reset = true;
                 }
             }
         });
-        if !self.ready && (!self.paused || self.rows.is_empty()) {
-            self.snapshot(sys);
-        } else if reset {
+        if reset {
             self.rebuild();
         }
-        let status = if self.paused {
-            "Table paused".to_owned()
-        } else {
-            format!("Refresh every {PROCESS_REFRESH_INTERVAL} s")
-        };
-        ui.small(format!(
-            "{} of {} processes  ·  {status}",
-            self.visible.len(),
-            self.rows.len()
-        ));
+        let status = if self.paused { "Table paused".to_owned() }
+            else { format!("Refresh every {PROCESS_REFRESH_INTERVAL} s") };
+        ui.small(format!("{} of {} processes  |  {status}  |  Click a name for details",self.visible.len(),self.rows.len()));
         if self.visible.is_empty() {
-            ui.label(if self.rows.is_empty() {
-                "No process data available"
-            } else {
-                "No matching processes"
-            });
+            ui.label(if self.rows.is_empty() { "No process data available" } else { "No matching processes" });
             return;
         }
         let mut scroll = egui::ScrollArea::vertical().id_salt("process_table");
-        if reset {
-            scroll = scroll.vertical_scroll_offset(0.0);
-        }
-        let height = ui
-            .text_style_height(&egui::TextStyle::Body)
-            .max(ui.spacing().interact_size.y)
-            .max(24.0);
+        if reset { scroll = scroll.vertical_scroll_offset(0.0); }
+        let height = ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y).max(24.0);
         scroll.show_rows(ui, height, self.visible.len(), |ui, range| {
             for index in range {
                 let r = &self.rows[self.visible[index]];
                 ui.horizontal(|ui| {
-                    ui.add_sized([widths[0], height], egui::Label::new(&r.name).truncate())
-                        .on_hover_text(&r.name);
+                    let name = egui::Label::new(&r.name).truncate().sense(egui::Sense::click());
+                    if ui.add_sized([widths[0], height], name).on_hover_text(&r.name).clicked() {
+                        let at = self.sampled.unwrap_or_else(Instant::now);
+                        self.details = Some(Details::open(r, at, sys));
+                    }
                     for (width, label) in [
-                        (widths[1], r.pid.to_string()),
-                        (widths[2], format!("{:.2}", r.cpu)),
-                        (widths[3], format!("{:.2}", r.bytes as f64 / MIB)),
+                        (widths[1],r.pid.to_string()),
+                        (widths[2],format!("{:.2}",r.cpu)),
+                        (widths[3],format!("{:.2}",r.bytes as f64 / MIB)),
                     ] {
-                        ui.add_sized([width, height], egui::Label::new(label).truncate());
+                        ui.add_sized([width,height],egui::Label::new(label).truncate());
                     }
                 });
             }
@@ -206,9 +185,9 @@ mod tests {
     fn table() -> ProcessTable {
         ProcessTable {
             rows: vec![
-                Row::new(120, "Zed.exe".into(), 3.0, 20),
-                Row::new(12, "worker.exe".into(), 9.0, 10),
-                Row::new(7, "Browser.exe".into(), 1.0, 20),
+                Row::new(120,"Zed.exe".into(),3.0,20),
+                Row::new(12,"worker.exe".into(),9.0,10),
+                Row::new(7,"Browser.exe".into(),1.0,20),
             ],
             ..Default::default()
         }
@@ -220,9 +199,9 @@ mod tests {
     #[test]
     fn ram_defaults_to_descending_with_pid_ties() {
         let mut t = table();
-        assert_eq!(ids(&mut t), [7, 120, 12]);
+        assert_eq!(ids(&mut t), [7,120,12]);
         t.sort_by(Column::Ram);
-        assert_eq!(ids(&mut t), [12, 7, 120]);
+        assert_eq!(ids(&mut t), [12,7,120]);
     }
     #[test]
     fn name_search_ignores_case_and_spaces() {
@@ -232,7 +211,7 @@ mod tests {
         t.query = "missing".into();
         assert!(ids(&mut t).is_empty());
         t.query.clear();
-        assert_eq!(ids(&mut t).len(), 3);
+        assert_eq!(ids(&mut t).len(),3);
     }
     #[test]
     fn pid_is_exact() {
@@ -244,11 +223,11 @@ mod tests {
     fn sort_by_cpu_name_and_pid() {
         let mut t = table();
         t.sort_by(Column::Cpu);
-        assert_eq!(ids(&mut t), [12, 120, 7]);
+        assert_eq!(ids(&mut t), [12,120,7]);
         t.sort_by(Column::Name);
-        assert_eq!(ids(&mut t), [7, 12, 120]);
+        assert_eq!(ids(&mut t), [7,12,120]);
         t.sort_by(Column::Pid);
         t.sort_by(Column::Pid);
-        assert_eq!(ids(&mut t), [120, 12, 7]);
+        assert_eq!(ids(&mut t), [120,12,7]);
     }
 }
