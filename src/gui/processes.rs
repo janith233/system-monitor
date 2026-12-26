@@ -123,11 +123,11 @@ impl ProcessTable {
         if !self.ready && (!self.paused || self.rows.is_empty()) {
             self.snapshot(sys);
         }
-        if let Some(view) = &self.details {
+        if let Some(view) = &mut self.details {
             if self.paused {
                 ui.small("Paused. Resume to refresh readings and check for exit.");
             }
-            if view.show(ui) {
+            if view.show(ui, self.paused) {
                 self.details = None;
                 self.rebuild();
             }

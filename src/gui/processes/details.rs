@@ -1,3 +1,5 @@
+mod end_task;
+use end_task::Target;
 use super::{MIB, Row};
 use eframe::egui::{self, Color32, Ui};
 use egui_plot::{Line, Plot};
@@ -20,6 +22,9 @@ pub(super) struct Details {
     runtime: u64,
     samples: VecDeque<Sample>,
     stopped: bool,
+    target: Result<Target, String>,
+    confirm: Option<Instant>,
+    result: Option<String>,
 }
 
 impl Details {
@@ -32,6 +37,9 @@ impl Details {
             runtime: row.runtime,
             samples: VecDeque::with_capacity(LIMIT),
             stopped: false,
+            target: Err("No verified process.".into()),
+            confirm: None,
+            result: None,
         }
     }
 
@@ -51,6 +59,7 @@ impl Details {
                 view.lookup(&probe)
             });
         }
+        view.target = Target::capture(row.pid, row.start, &row.name, view.path.as_deref());
         view
     }
 
@@ -78,6 +87,8 @@ impl Details {
             r.pid == self.pid && r.start == self.start && r.name == self.name
         }) else {
             self.stopped = true;
+            self.target = Err("Process unavailable.".into());
+            self.confirm = None;
             return;
         };
         if self.samples.back().is_some_and(|s| at <= s.at) {
@@ -94,7 +105,53 @@ impl Details {
         });
     }
 
-    pub(super) fn show(&self, ui: &mut Ui) -> bool {
+    fn actions(&mut self, ui: &mut Ui, paused: bool) {
+        if paused || self.stopped {
+            self.confirm = None;
+        }
+        if self.stopped {
+            return;
+        }
+        if let Some(message) = &self.result {
+            ui.label(message);
+            return;
+        }
+        let target = match &self.target {
+            Ok(target) => target,
+            Err(reason) => {
+                ui.colored_label(Color32::GOLD, format!("End Task unavailable. {reason}"));
+                return;
+            }
+        };
+        if paused {
+            return;
+        }
+        if let Some(when) = self.confirm {
+            if when.elapsed().as_secs() >= 15 || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.confirm = None;
+                return;
+            }
+            ui.group(|ui| {
+                ui.strong(format!("Force end {} (PID {})?", self.name, self.pid));
+                ui.colored_label(Color32::GOLD, "Unsaved work may be lost. This ends only the selected process.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.confirm = None;
+                    } else if ui.button("Force end this process").clicked() {
+                        self.confirm = None;
+                        self.result = Some(match target.end() {
+                            Ok(()) => "Termination requested. Waiting for the next refresh.".to_owned(),
+                            Err(reason) => reason,
+                        });
+                    }
+                });
+            });
+        } else if ui.button("End Task...").clicked() {
+            self.confirm = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, paused: bool) -> bool {
         let back = ui.button("< Back to processes").clicked();
         egui::ScrollArea::vertical().id_salt(("details", self.pid, self.start)).show(ui, |ui| {
             ui.heading(&self.name);
@@ -109,6 +166,9 @@ impl Details {
                 ui.label(format!("Runtime  {} h {:02} min {:02} s", t / 3600, t / 60 % 60, t % 60));
             }
             ui.label(format!("Executable  {}", self.path.as_deref().unwrap_or("Unavailable")));
+            if !back {
+                self.actions(ui, paused);
+            }
             ui.separator();
             if let Some(last) = self.samples.back() {
                 ui.heading(format!("CPU  {:.2}%", last.cpu));
